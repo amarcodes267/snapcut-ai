@@ -1,0 +1,349 @@
+{
+  "name": "SnapCut AI - 06 Contact Form & Admin Email Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "snapcut-contact",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "={{ $env.ALLOWED_ORIGIN }}"
+        }
+      },
+      "id": "contact-webhook",
+      "name": "Contact Form Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 360],
+      "webhookId": "snapcut-contact"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst rawHeaders = $json.headers || {};\nconst headers = Object.fromEntries(\n  Object.entries(rawHeaders).map(([k, v]) => [String(k).toLowerCase(), String(v ?? '')])\n);\nconst body = ($json.body && typeof $json.body === 'object' && !Array.isArray($json.body)) ? $json.body : null;\n\nconst invalid = (msg, code = 'validation_error') => [{\n  json: { valid: false, is_spam: false, error_code: code, error_message: msg }\n}];\n\nif (!body) {\n  return invalid('Request body must be a valid JSON object.', 'invalid_body');\n}\n\n// Honeypot spam detection (optional hidden field if supplied by client/bot)\nconst honeypot = String(body.website || body.honeypot || body.company_url || '').trim();\nif (honeypot.length > 0) {\n  return [{ json: { valid: true, is_spam: true } }];\n}\n\n// Strip ASCII control chars except newline/tab for message; strip CRLF from headers/subject/email\nconst stripCtrl = (s) => String(s ?? '').replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, '');\nconst stripCrlf = (s) => stripCtrl(s).replace(/[\\r\\n]+/g, ' ').trim();\n\nconst name = stripCrlf(body.name);\nconst email = stripCrlf(body.email).toLowerCase();\nconst subject = stripCrlf(body.subject);\nconst message = stripCtrl(body.message).replace(/\\r\\n/g, '\\n').trim();\n\nif (name.length < 2 || name.length > 120) {\n  return invalid('Name must be between 2 and 120 characters.', 'invalid_name');\n}\nif (email.length < 5 || email.length > 254 || !/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email)) {\n  return invalid('Please provide a valid email address.', 'invalid_email');\n}\nif (subject.length < 3 || subject.length > 200) {\n  return invalid('Subject must be between 3 and 200 characters.', 'invalid_subject');\n}\nif (message.length < 10 || message.length > 5000) {\n  return invalid('Message must be between 10 and 5000 characters.', 'invalid_message');\n}\n\n// Prevent HTML injection in email templates\nconst escapeHtml = (value) => String(value)\n  .replace(/&/g, '&amp;')\n  .replace(/</g, '&lt;')\n  .replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;')\n  .replace(/'/g, '&#39;');\n\nconst forwardedFor = String(headers['cf-connecting-ip'] || headers['x-forwarded-for'] || '').split(',')[0].trim();\nconst salt = String($env.CONTACT_HASH_SALT || 'snapcut_contact').trim();\nconst clientHash = forwardedFor\n  ? crypto.createHash('sha256').update(`${salt}:${forwardedFor}`).digest('hex')\n  : null;\nconst dedupeKey = crypto\n  .createHash('sha256')\n  .update(`${email}|${subject}|${message}`)\n  .digest('hex');\n\nconst submittedAt = new Date().toISOString();\n\nreturn [{\n  json: {\n    valid: true,\n    is_spam: false,\n    name,\n    email,\n    subject,\n    message,\n    safe_name: escapeHtml(name),\n    safe_email: escapeHtml(email),\n    safe_subject: escapeHtml(subject),\n    safe_message_html: escapeHtml(message).replace(/\\n/g, '<br/>'),\n    client_hash: clientHash,\n    dedupe_key: dedupeKey,\n    submitted_at: submittedAt\n  }\n}];"
+      },
+      "id": "validate-sanitize",
+      "name": "Validate, Sanitize & Spam Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [380, 360]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "is-valid",
+      "name": "Is Valid Submission?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [600, 360]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.is_spam }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "is-spam",
+      "name": "Is Honeypot Spam?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [820, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ source: 'frontend', level: 'info', event: 'contact_spam_blocked', message: 'Blocked contact submission via honeypot check.', metadata: { workflow: '06-contact-workflow' } }) }}",
+        "options": { "timeout": 5000, "response": { "response": { "neverError": true } } }
+      },
+      "id": "log-spam",
+      "name": "Log Spam Blocked",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1060, 120],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, message: 'Thank you for reaching out.' }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-spam-ack",
+      "name": "Return Silent 200 (Bot)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1280, 120]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/submit_contact_inquiry",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_name: $json.name, p_email: $json.email, p_subject: $json.subject, p_message: $json.message, p_client_hash: $json.client_hash, p_dedupe_key: $json.dedupe_key }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": { "response": { "fullResponse": true, "neverError": true } }
+        }
+      },
+      "id": "save-inquiry-rpc",
+      "name": "Save Inquiry & Check Limits (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1060, 320],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode === 200 && Boolean($json.body && $json.body.ok === true && $json.body.duplicate === false && $json.body.inquiry_id) }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "saved-fresh",
+      "name": "Saved New Inquiry?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1280, 320]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.CONTACT_FROM_EMAIL }}",
+        "toEmail": "={{ $env.CONTACT_ADMIN_EMAIL }}",
+        "subject": "=[SnapCut AI Contact] {{ $('Validate, Sanitize & Spam Check').item.json.subject }}",
+        "emailFormat": "html",
+        "html": "=<div style=\"font-family:Inter,Arial,sans-serif;background:#070614;color:#F1F5F9;padding:24px;border-radius:12px;border:1px solid #2b2452;\"><h2 style=\"margin:0 0 12px;color:#C084FC;\">New SnapCut AI Contact Inquiry</h2><table style=\"width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px;\"><tr><td style=\"padding:6px 0;color:#A1A6C2;width:110px;\"><strong>Inquiry ID</strong></td><td style=\"padding:6px 0;font-family:monospace;\">{{ $('Save Inquiry & Check Limits (RPC)').item.json.body.inquiry_id }}</td></tr><tr><td style=\"padding:6px 0;color:#A1A6C2;\"><strong>From</strong></td><td style=\"padding:6px 0;\">{{ $('Validate, Sanitize & Spam Check').item.json.safe_name }} &lt;{{ $('Validate, Sanitize & Spam Check').item.json.safe_email }}&gt;</td></tr><tr><td style=\"padding:6px 0;color:#A1A6C2;\"><strong>Subject</strong></td><td style=\"padding:6px 0;\">{{ $('Validate, Sanitize & Spam Check').item.json.safe_subject }}</td></tr><tr><td style=\"padding:6px 0;color:#A1A6C2;\"><strong>Submitted</strong></td><td style=\"padding:6px 0;\">{{ $('Validate, Sanitize & Spam Check').item.json.submitted_at }}</td></tr></table><div style=\"background:#110F24;padding:16px;border-radius:8px;border:1px solid #252046;font-size:14px;line-height:1.6;\">{{ $('Validate, Sanitize & Spam Check').item.json.safe_message_html }}</div><p style=\"margin:16px 0 0;font-size:12px;color:#A1A6C2;\">Reply directly to this email to respond to the sender. Inquiry is stored securely in Supabase <code>public.contact_inquiries</code>.</p></div>",
+        "options": {
+          "replyTo": "={{ $('Validate, Sanitize & Spam Check').item.json.email }}"
+        }
+      },
+      "id": "send-admin-email",
+      "name": "Send Admin Email Notification",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1520, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ !$json.error && Boolean($json.messageId || (Array.isArray($json.accepted) && $json.accepted.length > 0)) }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "email-sent-ok",
+      "name": "Email Delivered?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1740, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/update_contact_email_status",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_inquiry_id: $('Save Inquiry & Check Limits (RPC)').item.json.body.inquiry_id, p_sent: true }) }}",
+        "options": { "timeout": 8000, "response": { "response": { "neverError": true } } }
+      },
+      "id": "mark-email-sent",
+      "name": "Record Email Sent (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1980, 120],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, duplicate: false, email_sent: true, inquiry_id: $('Save Inquiry & Check Limits (RPC)').item.json.body.inquiry_id, message: 'Your inquiry has been received. Our team will reply shortly.' }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-success",
+      "name": "Return 200 Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2200, 120]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/update_contact_email_status",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_inquiry_id: $('Save Inquiry & Check Limits (RPC)').item.json.body.inquiry_id, p_sent: false, p_error: 'smtp_delivery_failed' }) }}",
+        "options": { "timeout": 8000, "response": { "response": { "neverError": true } } }
+      },
+      "id": "mark-email-failed",
+      "name": "Record Email Failure (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1980, 300],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ source: 'frontend', level: 'warn', event: 'contact_email_failed', message: 'Contact inquiry saved, but administrator email delivery failed.', metadata: { workflow: '06-contact-workflow', inquiry_id: $('Save Inquiry & Check Limits (RPC)').item.json.body.inquiry_id } }) }}",
+        "options": { "timeout": 5000, "response": { "response": { "neverError": true } } }
+      },
+      "id": "log-email-failed",
+      "name": "Log Email Delivery Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2200, 300],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, duplicate: false, email_sent: false, inquiry_id: $('Save Inquiry & Check Limits (RPC)').item.json.body.inquiry_id, message: 'Your inquiry was saved securely. Our team will review it shortly.' }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-email-pending",
+      "name": "Return 200 Saved (Email Pending)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2420, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify(($json.statusCode === 200 && $json.body && $json.body.duplicate) ? { success: true, duplicate: true, inquiry_id: $json.body.inquiry_id, message: $json.body.message } : (($json.body && $json.body.status === 429) ? { success: false, error: 'Too many inquiries submitted. Please wait a few minutes before trying again.', code: 'rate_limit_exceeded' } : { success: false, error: 'Unable to save your inquiry right now. Please try again shortly.', code: ($json.body && $json.body.reason) || 'storage_error' })) }}",
+        "options": {
+          "responseCode": "={{ ($json.statusCode === 200 && $json.body && $json.body.duplicate) ? 200 : (($json.body && $json.body.status) ? $json.body.status : 500) }}"
+        }
+      },
+      "id": "respond-save-other",
+      "name": "Return Duplicate / RateLimit / DB Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1520, 460]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, error: $json.error_message, code: $json.error_code }) }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "respond-400",
+      "name": "Return 400 Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [820, 500]
+    }
+  ],
+  "connections": {
+    "Contact Form Webhook": { "main": [[{ "node": "Validate, Sanitize & Spam Check", "type": "main", "index": 0 }]] },
+    "Validate, Sanitize & Spam Check": { "main": [[{ "node": "Is Valid Submission?", "type": "main", "index": 0 }]] },
+    "Is Valid Submission?": {
+      "main": [
+        [{ "node": "Is Honeypot Spam?", "type": "main", "index": 0 }],
+        [{ "node": "Return 400 Validation Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Is Honeypot Spam?": {
+      "main": [
+        [{ "node": "Log Spam Blocked", "type": "main", "index": 0 }],
+        [{ "node": "Save Inquiry & Check Limits (RPC)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Spam Blocked": { "main": [[{ "node": "Return Silent 200 (Bot)", "type": "main", "index": 0 }]] },
+    "Save Inquiry & Check Limits (RPC)": { "main": [[{ "node": "Saved New Inquiry?", "type": "main", "index": 0 }]] },
+    "Saved New Inquiry?": {
+      "main": [
+        [{ "node": "Send Admin Email Notification", "type": "main", "index": 0 }],
+        [{ "node": "Return Duplicate / RateLimit / DB Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Admin Email Notification": { "main": [[{ "node": "Email Delivered?", "type": "main", "index": 0 }]] },
+    "Email Delivered?": {
+      "main": [
+        [{ "node": "Record Email Sent (RPC)", "type": "main", "index": 0 }],
+        [{ "node": "Record Email Failure (RPC)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Record Email Sent (RPC)": { "main": [[{ "node": "Return 200 Success", "type": "main", "index": 0 }]] },
+    "Record Email Failure (RPC)": { "main": [[{ "node": "Log Email Delivery Failure", "type": "main", "index": 0 }]] },
+    "Log Email Delivery Failure": { "main": [[{ "node": "Return 200 Saved (Email Pending)", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" }
+}

@@ -1,0 +1,1273 @@
+{
+  "name": "SnapCut AI - 01 Background Removal Pipeline (Hardened)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "6b8c1eb6-b75a-40ab-b5c4-1ee04fafa3c2",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "={{ $env.ALLOWED_ORIGIN }}"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        360
+      ],
+      "webhookId": "6b8c1eb6-b75a-40ab-b5c4-1ee04fafa3c2"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawHeaders = $json.headers || {};\nconst headers = Object.fromEntries(\n  Object.entries(rawHeaders).map(([k, v]) => [String(k).toLowerCase(), String(v ?? '')])\n);\nconst authHeader = headers['authorization'] || '';\nconst match = authHeader.match(/^Bearer\\s+([^\\s]+)$/i);\nconst token = match ? match[1].trim() : '';\nconst looksLikeJwt = token.length > 20 && token.split('.').length === 3;\nconst body = ($json.body && typeof $json.body === 'object') ? $json.body : {};\n\nreturn [{\n  json: {\n    has_token: looksLikeJwt,\n    access_token: looksLikeJwt ? token : '',\n    body,\n    started_at: Date.now()\n  }\n}];"
+      },
+      "id": "extract-bearer",
+      "name": "Extract Bearer Token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.has_token }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "has-bearer-token",
+      "name": "Has Bearer Token?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/auth/v1/user",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_ANON_KEY || $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.access_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "verify-jwt",
+      "name": "Verify Supabase JWT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        260
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode === 200 && Boolean($json.body && $json.body.id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "jwt-valid",
+      "name": "JWT Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1060,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst verifiedUserId = $('Verify Supabase JWT').item.json.body.id;\nconst ctx = $('Extract Bearer Token').item.json;\nconst body = ctx.body || {};\nconst cloudName = String($env.CLOUDINARY_CLOUD_NAME || '').trim();\n\nconst reject = (httpStatus, code, message) => [{\n  json: {\n    valid: false,\n    http_status: httpStatus,\n    error_code: code,\n    error_message: message,\n    verified_user_id: verifiedUserId,\n    started_at: ctx.started_at\n  }\n}];\n\n// Never trust body.user_id â€” reject explicit user impersonation attempts\nif (body.user_id && String(body.user_id).trim() !== verifiedUserId) {\n  return reject(401, 'user_id_mismatch', 'Authenticated user does not match requested user_id.');\n}\n\nif (!cloudName) {\n  return reject(500, 'server_misconfigured', 'CLOUDINARY_CLOUD_NAME is not configured.');\n}\n\nconst allowedMime = ['image/jpeg', 'image/png', 'image/webp'];\nconst required = ['original_url', 'original_public_id', 'original_filename'];\nfor (const field of required) {\n  if (!body[field] || String(body[field]).trim().length === 0) {\n    return reject(400, 'missing_field', `Missing required field: ${field}`);\n  }\n}\n\n// Strict Cloudinary URL check pinned to our configured cloud & temp input folder (pure-JS parser for n8n Task Runner compatibility)\nconst originalUrl = String(body.original_url).trim();\nconst urlMatch = originalUrl.match(/^(https:)\\/\\/([^/:?#]+)(?::(\\d+))?(\\/[^?#]*)?(?:\\?[^#]*)?(?:#.*)?$/i);\nif (!urlMatch) {\n  return reject(400, 'invalid_url', 'original_url must be a valid HTTPS URL.');\n}\nconst parsedProtocol = urlMatch[1].toLowerCase();\nconst parsedHostname = urlMatch[2].toLowerCase();\nconst parsedPort = urlMatch[3] || '';\nconst parsedPathname = urlMatch[4] || '/';\nconst expectedPathPrefix = `/${cloudName}/image/upload/`;\nif (\n  parsedProtocol !== 'https:' ||\n  parsedHostname !== 'res.cloudinary.com' ||\n  parsedHostname.includes('@') ||\n  (parsedPort && parsedPort !== '443') ||\n  !parsedPathname.startsWith(expectedPathPrefix) ||\n  !parsedPathname.includes('/snapcut-temp/inputs/') ||\n  parsedPathname.includes('..')\n) {\n  return reject(400, 'invalid_cloudinary_url', 'Only temporary images from the configured Cloudinary snapcut-temp/inputs folder are allowed.');\n}\n\nconst originalPublicId = String(body.original_public_id).trim();\nif (!originalPublicId.startsWith('snapcut-temp/inputs/') || originalPublicId.includes('..')) {\n  return reject(400, 'invalid_public_id', 'original_public_id must reside in snapcut-temp/inputs/.');\n}\n\nconst fileSize = Number(body.file_size_bytes);\nif (!Number.isFinite(fileSize) || fileSize <= 0 || fileSize > 10485760) {\n  return reject(400, 'invalid_file_size', 'file_size_bytes must be between 1 byte and 10 MB.');\n}\n\nconst width = Number(body.width);\nconst height = Number(body.height);\nif (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0 || width > 5000 || height > 5000) {\n  return reject(400, 'invalid_dimensions', 'Image dimensions must be between 1x1 and 5000x5000 px.');\n}\n\nconst mimeType = String(body.mime_type || '').trim().toLowerCase();\nif (!allowedMime.includes(mimeType)) {\n  return reject(400, 'unsupported_mime_type', 'Only image/jpeg, image/png, and image/webp are supported.');\n}\n\nconst outputFormat = String(body.output_format || 'png').trim().toLowerCase();\nif (outputFormat !== 'png') {\n  return reject(400, 'unsupported_output_format', 'Only png output_format is currently supported.');\n}\n\nconst sanitizedFilename = String(body.original_filename).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);\n\nreturn [{\n  json: {\n    valid: true,\n    verified_user_id: verifiedUserId,\n    reference_id: `bg_${crypto.randomUUID()}`,\n    original_url: originalUrl,\n    original_public_id: originalPublicId,\n    original_filename: sanitizedFilename,\n    file_size_bytes: Math.round(fileSize),\n    width: Math.round(width),\n    height: Math.round(height),\n    mime_type: mimeType,\n    output_format: outputFormat,\n    started_at: ctx.started_at\n  }\n}];"
+      },
+      "id": "validate-payload",
+      "name": "Validate Request & Cloudinary URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "request-valid",
+      "name": "Request Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1520,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/consume_user_credit",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_user_id: $json.verified_user_id, p_reference_id: $json.reference_id }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "consume-credit",
+      "name": "Consume Credit (Supabase RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        80
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode === 200 && Boolean($json.body && $json.body.allowed === true) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-quota",
+      "name": "Credit Allowed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://res.cloudinary.com/{{ $env.CLOUDINARY_CLOUD_NAME }}/image/upload/e_background_removal/f_png/{{ $('Validate Request & Cloudinary URL').item.json.original_public_id }}.png",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "ai-remove-bg",
+      "name": "AI Background Removal (Cloudinary)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2220,
+        -40
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ Boolean($binary && $binary.data && String($binary.data.mimeType || '').startsWith('image/')) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "removebg-ok",
+      "name": "Cloudinary AI Succeeded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2440,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.cloudinary.com/v1_1/{{ $env.CLOUDINARY_CLOUD_NAME }}/image/upload",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            },
+            {
+              "name": "upload_preset",
+              "value": "={{ $env.CLOUDINARY_UPLOAD_PRESET }}"
+            },
+            {
+              "name": "folder",
+              "value": "snapcut-temp/outputs"
+            },
+            {
+              "name": "tags",
+              "value": "snapcut_temp,ttl_24h"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "cloudinary-upload",
+      "name": "Upload Cutout to Cloudinary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2680,
+        -160
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode === 200 && Boolean($json.body && $json.body.secure_url && $json.body.public_id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "cloudinary-ok",
+      "name": "Cloudinary Upload Succeeded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2900,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/uploads",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Prefer",
+              "value": "return=representation"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $('Validate Request & Cloudinary URL').item.json.verified_user_id, original_filename: $('Validate Request & Cloudinary URL').item.json.original_filename, original_url: $('Validate Request & Cloudinary URL').item.json.original_url, original_public_id: $('Validate Request & Cloudinary URL').item.json.original_public_id, result_url: $json.body.secure_url, result_public_id: $json.body.public_id, file_size_bytes: $('Validate Request & Cloudinary URL').item.json.file_size_bytes, width: $('Validate Request & Cloudinary URL').item.json.width, height: $('Validate Request & Cloudinary URL').item.json.height, mime_type: $('Validate Request & Cloudinary URL').item.json.mime_type, status: 'completed', processing_time_ms: Date.now() - $('Validate Request & Cloudinary URL').item.json.started_at, ai_provider: 'cloudinary_ai' }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "supabase-insert",
+      "name": "Save Metadata to Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3140,
+        -260
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ ($json.statusCode === 200 || $json.statusCode === 201) && Array.isArray($json.body) && $json.body.length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "supabase-insert-ok",
+      "name": "Upload Save Succeeded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3360,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/check_webhook_rate_limit",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_bucket_key: 'bg:' + $('Verify Supabase JWT').item.json.body.id, p_max_requests: 20, p_window_seconds: 60 }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "rate-limit-bg",
+      "name": "Check Rate Limit (20/min)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode !== 200 || ($json.body && $json.body.allowed !== false) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "rate-limit-bg-ok",
+      "name": "Within Rate Limit?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1240,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: 'Too many background removal requests. Please wait a moment.', code: 'rate_limit_exceeded', retry_after_seconds: ($json.body && $json.body.retry_after_seconds) || 60 }) }}",
+        "options": {
+          "responseCode": 429
+        }
+      },
+      "id": "respond-429-bg",
+      "name": "Return 429 Rate Limited",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1460,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $('Validate Request & Cloudinary URL').item.json.verified_user_id, source: 'n8n_process', level: 'info', event: 'background_removed', message: 'Image background removed successfully.', metadata: { workflow: '01-background-removal', upload_id: $json.body[0].id, reference_id: $('Validate Request & Cloudinary URL').item.json.reference_id, processing_time_ms: $json.body[0].processing_time_ms, ai_provider: 'cloudinary_ai' } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-success",
+      "name": "Log Success",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3600,
+        -340
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ upload_id: $('Save Metadata to Supabase').item.json.body[0].id, result_url: $('Save Metadata to Supabase').item.json.body[0].result_url, result_public_id: $('Save Metadata to Supabase').item.json.body[0].result_public_id, processing_time_ms: $('Save Metadata to Supabase').item.json.body[0].processing_time_ms, ai_provider: $('Save Metadata to Supabase').item.json.body[0].ai_provider, expires_at: $('Save Metadata to Supabase').item.json.body[0].expires_at, credits_remaining: $('Consume Credit (Supabase RPC)').item.json.body.remaining }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-success",
+      "name": "Return Result URL (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3820,
+        -340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json || {};\nconst headers = raw.headers || {};\nconst cldErr = headers['x-cld-error'] || headers['X-Cld-Error'] || '';\nconst errMsg = cldErr || (raw.error && raw.error.message) || raw.message || 'Upstream AI background removal failed.';\nconst status = Number(raw.statusCode || (raw.error && raw.error.status) || 502);\nlet httpCode = 502;\nlet safeReason = 'ai_provider_failed';\nif (status === 429) { httpCode = 429; safeReason = 'ai_rate_limit_exceeded'; }\nelse if (status === 423) { httpCode = 503; safeReason = 'ai_processing_timeout'; }\nelse if (status === 400 || status === 422) { httpCode = 400; safeReason = 'ai_invalid_image'; }\nelse if (status === 402 || status === 403) { httpCode = 502; safeReason = 'ai_provider_auth_or_quota_error'; }\nreturn [{\n  json: {\n    stage: 'cloudinary_ai',\n    http_status: httpCode,\n    reason: safeReason,\n    safe_message: String(errMsg).replace(/key[^\\s]*/gi, '[redacted]').slice(0, 240)\n  }\n}];"
+      },
+      "id": "classify-removebg-err",
+      "name": "Classify Cloudinary AI Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2680,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const status = Number($json.statusCode || 500);\nreturn [{\n  json: {\n    stage: 'cloudinary_upload',\n    http_status: 500,\n    reason: 'cloudinary_upload_failed',\n    safe_message: `Temporary output upload failed (HTTP ${status}).`\n  }\n}];"
+      },
+      "id": "classify-cloudinary-err",
+      "name": "Classify Cloudinary Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3140,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{\n  json: {\n    stage: 'supabase_save',\n    http_status: 500,\n    reason: 'metadata_save_failed',\n    safe_message: 'Failed to persist upload metadata.'\n  }\n}];"
+      },
+      "id": "classify-save-err",
+      "name": "Classify Save Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3600,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/refund_user_credit",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_user_id: $('Validate Request & Cloudinary URL').item.json.verified_user_id, p_reference_id: $('Consume Credit (Supabase RPC)').item.json.body.reference_id, p_source: $('Consume Credit (Supabase RPC)').item.json.body.source, p_reason: $json.reason }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "refund-credit",
+      "name": "Refund Credit (Supabase RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3840,
+        120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/uploads",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $('Validate Request & Cloudinary URL').item.json.verified_user_id, original_filename: $('Validate Request & Cloudinary URL').item.json.original_filename, original_url: $('Validate Request & Cloudinary URL').item.json.original_url, original_public_id: $('Validate Request & Cloudinary URL').item.json.original_public_id, file_size_bytes: $('Validate Request & Cloudinary URL').item.json.file_size_bytes, width: $('Validate Request & Cloudinary URL').item.json.width, height: $('Validate Request & Cloudinary URL').item.json.height, mime_type: $('Validate Request & Cloudinary URL').item.json.mime_type, status: 'failed', ai_provider: 'cloudinary_ai', error_message: $('Classify Cloudinary AI Failure').isExecuted ? $('Classify Cloudinary AI Failure').item.json.safe_message : ($('Classify Cloudinary Failure').isExecuted ? $('Classify Cloudinary Failure').item.json.safe_message : $('Classify Save Failure').item.json.safe_message) }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "save-failed-upload",
+      "name": "Record Failed Upload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4060,
+        120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $('Validate Request & Cloudinary URL').item.json.verified_user_id, source: 'n8n_process', level: 'error', event: 'processing_failed', message: $('Classify Cloudinary AI Failure').isExecuted ? $('Classify Cloudinary AI Failure').item.json.safe_message : ($('Classify Cloudinary Failure').isExecuted ? $('Classify Cloudinary Failure').item.json.safe_message : $('Classify Save Failure').item.json.safe_message), metadata: { workflow: '01-background-removal', reference_id: $('Validate Request & Cloudinary URL').item.json.reference_id, stage: $('Classify Cloudinary AI Failure').isExecuted ? 'remove_bg' : ($('Classify Cloudinary Failure').isExecuted ? 'cloudinary_upload' : 'supabase_save'), refunded: Boolean($('Refund Credit (Supabase RPC)').item.json.body && $('Refund Credit (Supabase RPC)').item.json.body.refunded) } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-processing-failure",
+      "name": "Log Processing Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4280,
+        120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: 'Background removal failed. Any deducted credit has been refunded.', code: ($('Classify Cloudinary AI Failure').isExecuted ? $('Classify Cloudinary AI Failure').item.json.reason : ($('Classify Cloudinary Failure').isExecuted ? $('Classify Cloudinary Failure').item.json.reason : $('Classify Save Failure').item.json.reason)), refunded: Boolean($('Refund Credit (Supabase RPC)').item.json.body && $('Refund Credit (Supabase RPC)').item.json.body.refunded) }) }}",
+        "options": {
+          "responseCode": "={{ $('Classify Cloudinary AI Failure').isExecuted ? $('Classify Cloudinary AI Failure').item.json.http_status : ($('Classify Cloudinary Failure').isExecuted ? 500 : 500) }}"
+        }
+      },
+      "id": "respond-processing-err",
+      "name": "Return Processing Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        4500,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: ($json.body && $json.body.reason === 'account_suspended') ? 'Account is suspended.' : (($json.body && $json.body.reason === 'quota_exceeded') ? 'Quota exceeded. Upgrade to Pro Monthly or purchase a credit pack.' : 'Unable to verify credit balance.'), code: ($json.body && $json.body.reason) || 'credit_check_failed' }) }}",
+        "options": {
+          "responseCode": "={{ ($json.body && $json.body.reason === 'quota_exceeded') ? 402 : (($json.body && $json.body.reason === 'account_suspended') ? 403 : 500) }}"
+        }
+      },
+      "id": "respond-quota-error",
+      "name": "Return Credit Error (402/403/500)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2220,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $json.verified_user_id || null, source: 'n8n_process', level: 'warn', event: $json.error_code || 'validation_failed', message: $json.error_message || 'Request rejected.', metadata: { workflow: '01-background-removal', http_status: $json.http_status || 400 } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-validation-err",
+      "name": "Log Validation Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        340
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $('Validate Request & Cloudinary URL').item.json.error_message, code: $('Validate Request & Cloudinary URL').item.json.error_code }) }}",
+        "options": {
+          "responseCode": "={{ $('Validate Request & Cloudinary URL').item.json.http_status || 400 }}"
+        }
+      },
+      "id": "respond-validation-err",
+      "name": "Return Validation Error (400/401/500)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ source: 'n8n_process', level: 'warn', event: 'auth_failed', message: 'Rejected unauthenticated background removal request.', metadata: { workflow: '01-background-removal' } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-auth-err",
+      "name": "Log Auth Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        500
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: 'Authentication required. Provide a valid Supabase Bearer token.', code: 'unauthorized' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "respond-401",
+      "name": "Return 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1300,
+        500
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Extract Bearer Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Bearer Token": {
+      "main": [
+        [
+          {
+            "node": "Has Bearer Token?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Bearer Token?": {
+      "main": [
+        [
+          {
+            "node": "Verify Supabase JWT",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Auth Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Supabase JWT": {
+      "main": [
+        [
+          {
+            "node": "JWT Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "JWT Valid?": {
+      "main": [
+        [
+          {
+            "node": "Check Rate Limit (20/min)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Auth Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Rate Limit (20/min)": {
+      "main": [
+        [
+          {
+            "node": "Within Rate Limit?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Within Rate Limit?": {
+      "main": [
+        [
+          {
+            "node": "Validate Request & Cloudinary URL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 429 Rate Limited",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Request & Cloudinary URL": {
+      "main": [
+        [
+          {
+            "node": "Request Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Valid?": {
+      "main": [
+        [
+          {
+            "node": "Consume Credit (Supabase RPC)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Validation Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consume Credit (Supabase RPC)": {
+      "main": [
+        [
+          {
+            "node": "Credit Allowed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Credit Allowed?": {
+      "main": [
+        [
+          {
+            "node": "AI Background Removal (Cloudinary)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Credit Error (402/403/500)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Background Removal (Cloudinary)": {
+      "main": [
+        [
+          {
+            "node": "Cloudinary AI Succeeded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cloudinary AI Succeeded?": {
+      "main": [
+        [
+          {
+            "node": "Upload Cutout to Cloudinary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Cloudinary AI Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload Cutout to Cloudinary": {
+      "main": [
+        [
+          {
+            "node": "Cloudinary Upload Succeeded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cloudinary Upload Succeeded?": {
+      "main": [
+        [
+          {
+            "node": "Save Metadata to Supabase",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Cloudinary Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Metadata to Supabase": {
+      "main": [
+        [
+          {
+            "node": "Upload Save Succeeded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload Save Succeeded?": {
+      "main": [
+        [
+          {
+            "node": "Log Success",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Save Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Success": {
+      "main": [
+        [
+          {
+            "node": "Return Result URL (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Cloudinary AI Failure": {
+      "main": [
+        [
+          {
+            "node": "Refund Credit (Supabase RPC)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Cloudinary Failure": {
+      "main": [
+        [
+          {
+            "node": "Refund Credit (Supabase RPC)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Save Failure": {
+      "main": [
+        [
+          {
+            "node": "Refund Credit (Supabase RPC)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refund Credit (Supabase RPC)": {
+      "main": [
+        [
+          {
+            "node": "Record Failed Upload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Failed Upload": {
+      "main": [
+        [
+          {
+            "node": "Log Processing Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Processing Failure": {
+      "main": [
+        [
+          {
+            "node": "Return Processing Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Validation Failure": {
+      "main": [
+        [
+          {
+            "node": "Return Validation Error (400/401/500)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Auth Failure": {
+      "main": [
+        [
+          {
+            "node": "Return 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

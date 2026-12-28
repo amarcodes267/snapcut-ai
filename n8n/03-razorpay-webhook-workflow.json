@@ -1,0 +1,1020 @@
+{
+  "name": "SnapCut AI - 03 Razorpay Verify & Webhooks (Hardened)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "snapcut-verify-payment",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "={{ $env.ALLOWED_ORIGIN }}"
+        }
+      },
+      "id": "client-verify-webhook",
+      "name": "Client Payment Verify Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        220
+      ],
+      "webhookId": "snapcut-verify-payment"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawHeaders = $json.headers || {};\nconst headers = Object.fromEntries(\n  Object.entries(rawHeaders).map(([k, v]) => [String(k).toLowerCase(), String(v ?? '')])\n);\nconst authHeader = headers['authorization'] || '';\nconst match = authHeader.match(/^Bearer\\s+([^\\s]+)$/i);\nconst token = match ? match[1].trim() : '';\nconst looksLikeJwt = token.length > 20 && token.split('.').length === 3;\nconst body = ($json.body && typeof $json.body === 'object') ? $json.body : {};\n\nreturn [{\n  json: {\n    has_token: looksLikeJwt,\n    access_token: looksLikeJwt ? token : '',\n    body\n  }\n}];"
+      },
+      "id": "client-extract-jwt",
+      "name": "Extract Bearer Token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.has_token }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "client-has-jwt",
+      "name": "Has Bearer Token?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/auth/v1/user",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_ANON_KEY || $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.access_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "client-verify-jwt",
+      "name": "Verify Supabase JWT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode === 200 && Boolean($json.body && $json.body.id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "client-jwt-valid",
+      "name": "JWT Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1060,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst verifiedUserId = $('Verify Supabase JWT').item.json.body.id;\nconst body = $('Extract Bearer Token').item.json.body || {};\nconst secret = String($env.RAZORPAY_KEY_SECRET || '').trim();\n\nconst fail = (httpStatus, code, message) => [{\n  json: {\n    verified: false,\n    http_status: httpStatus,\n    error_code: code,\n    error_message: message,\n    verified_user_id: verifiedUserId\n  }\n}];\n\nif (!secret) {\n  return fail(500, 'server_misconfigured', 'Payment verification is temporarily unavailable.');\n}\n\nif (body.user_id && String(body.user_id).trim() !== verifiedUserId) {\n  return fail(401, 'user_id_mismatch', 'Authenticated user does not match requested user_id.');\n}\n\nconst orderId = String(body.razorpay_order_id || '').trim();\nconst paymentId = String(body.razorpay_payment_id || '').trim();\nconst signature = String(body.razorpay_signature || '').trim().toLowerCase();\n\nif (!/^order_[A-Za-z0-9]+$/.test(orderId)) {\n  return fail(400, 'invalid_order_id', 'Invalid razorpay_order_id format.');\n}\nif (!/^pay_[A-Za-z0-9]+$/.test(paymentId)) {\n  return fail(400, 'invalid_payment_id', 'Invalid razorpay_payment_id format.');\n}\nif (!/^[0-9a-f]{64}$/.test(signature)) {\n  return fail(400, 'invalid_signature_format', 'Invalid razorpay_signature format.');\n}\n\nconst expectedHex = crypto\n  .createHmac('sha256', secret)\n  .update(`${orderId}|${paymentId}`)\n  .digest('hex');\n\nconst expectedBuf = Buffer.from(expectedHex, 'hex');\nconst receivedBuf = Buffer.from(signature, 'hex');\nconst isMatch = expectedBuf.length === receivedBuf.length && crypto.timingSafeEqual(expectedBuf, receivedBuf);\n\nif (!isMatch) {\n  return fail(401, 'invalid_signature', 'Invalid Razorpay payment signature.');\n}\n\nreturn [{\n  json: {\n    verified: true,\n    verified_user_id: verifiedUserId,\n    razorpay_order_id: orderId,\n    razorpay_payment_id: paymentId,\n    razorpay_signature: signature\n  }\n}];"
+      },
+      "id": "client-hmac-verify",
+      "name": "Verify Client HMAC (timingSafeEqual)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.verified }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "client-hmac-ok",
+      "name": "Client Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1520,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/finalize_razorpay_payment",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_razorpay_order_id: $json.razorpay_order_id, p_razorpay_payment_id: $json.razorpay_payment_id, p_razorpay_signature: $json.razorpay_signature, p_verified_user_id: $json.verified_user_id, p_event_source: 'client_callback' }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "client-finalize-rpc",
+      "name": "Finalize Payment (Atomic RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -40
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify(($json.statusCode === 200 && $json.body && $json.body.ok) ? { verified: true, duplicate: Boolean($json.body.duplicate), message: $json.body.message || 'Payment verified and account updated.' } : { verified: false, error: ($json.body && $json.body.reason) || 'Payment finalization failed.' }) }}",
+        "options": {
+          "responseCode": "={{ ($json.statusCode === 200 && $json.body && $json.body.status) ? $json.body.status : 500 }}"
+        }
+      },
+      "id": "client-respond-final",
+      "name": "Return Client Verification Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2000,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/check_webhook_rate_limit",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_bucket_key: 'verify:' + $('Verify Supabase JWT').item.json.body.id, p_max_requests: 15, p_window_seconds: 60 }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "rate-limit-verify",
+      "name": "Check Rate Limit (15/min)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        100
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode !== 200 || ($json.body && $json.body.allowed !== false) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "rate-limit-verify-ok",
+      "name": "Within Rate Limit?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1240,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ verified: false, error: 'Too many verification requests. Please wait a moment.', code: 'rate_limit_exceeded', retry_after_seconds: ($json.body && $json.body.retry_after_seconds) || 60 }) }}",
+        "options": {
+          "responseCode": 429
+        }
+      },
+      "id": "respond-429-verify",
+      "name": "Return 429 Rate Limited",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1460,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $json.verified_user_id || null, source: 'n8n_razorpay', level: 'error', event: $json.error_code || 'payment_verify_rejected', message: $json.error_message || 'Rejected payment verification request.', metadata: { workflow: '03-razorpay-webhook', path: 'snapcut-verify-payment', http_status: $json.http_status || 401 } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "client-log-err",
+      "name": "Log Client Verify Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ verified: false, error: $('Verify Client HMAC (timingSafeEqual)').item.json.error_message, code: $('Verify Client HMAC (timingSafeEqual)').item.json.error_code }) }}",
+        "options": {
+          "responseCode": "={{ $('Verify Client HMAC (timingSafeEqual)').item.json.http_status || 401 }}"
+        }
+      },
+      "id": "client-respond-err",
+      "name": "Return Client Verify Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2000,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ source: 'n8n_razorpay', level: 'warn', event: 'auth_failed', message: 'Rejected unauthenticated client payment verification request.', metadata: { workflow: '03-razorpay-webhook', path: 'snapcut-verify-payment' } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "client-log-401",
+      "name": "Log Client Auth Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        360
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ verified: false, error: 'Authentication required. Provide a valid Supabase Bearer token.', code: 'unauthorized' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "client-respond-401",
+      "name": "Return 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1300,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "snapcut-razorpay-events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "s2s-razorpay-webhook",
+      "name": "Razorpay S2S Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        720
+      ],
+      "webhookId": "snapcut-razorpay-events"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst rawHeaders = $json.headers || {};\nconst headers = Object.fromEntries(\n  Object.entries(rawHeaders).map(([k, v]) => [String(k).toLowerCase(), String(v ?? '')])\n);\nconst secret = String($env.RAZORPAY_WEBHOOK_SECRET || '').trim();\nconst sigHeader = String(headers['x-razorpay-signature'] || '').trim().toLowerCase();\nconst eventId = String(headers['x-razorpay-event-id'] || '').trim();\n\nconst fail = (httpStatus, code, message) => [{\n  json: { valid: false, http_status: httpStatus, error_code: code, error_message: message }\n}];\n\nif (!secret) {\n  return fail(500, 'webhook_secret_missing', 'RAZORPAY_WEBHOOK_SECRET is not configured.');\n}\nif (!/^[0-9a-f]{64}$/.test(sigHeader)) {\n  return fail(401, 'missing_or_invalid_signature', 'Missing or malformed x-razorpay-signature header.');\n}\n\nlet rawBuffer;\ntry {\n  rawBuffer = await this.helpers.getBinaryDataBuffer(0, 'data');\n} catch {\n  return fail(400, 'raw_body_unavailable', 'Raw webhook body is required for Razorpay HMAC verification. Enable options.rawBody.');\n}\nif (!rawBuffer || rawBuffer.length === 0) {\n  return fail(400, 'empty_raw_body', 'Webhook request body is empty.');\n}\n\nconst expectedHex = crypto\n  .createHmac('sha256', secret)\n  .update(rawBuffer)\n  .digest('hex');\n\nconst expectedBuf = Buffer.from(expectedHex, 'hex');\nconst receivedBuf = Buffer.from(sigHeader, 'hex');\nconst isMatch = expectedBuf.length === receivedBuf.length && crypto.timingSafeEqual(expectedBuf, receivedBuf);\n\nif (!isMatch) {\n  return fail(401, 'invalid_webhook_signature', 'Razorpay webhook HMAC signature mismatch.');\n}\n\nlet payload;\ntry {\n  payload = JSON.parse(rawBuffer.toString('utf8'));\n} catch {\n  return fail(400, 'invalid_json', 'Webhook raw body is not valid JSON.');\n}\n\nconst eventType = String(payload.event || '').trim();\nconst paymentEntity = payload.payload && payload.payload.payment && payload.payload.payment.entity ? payload.payload.payment.entity : {};\n\nreturn [{\n  json: {\n    valid: true,\n    event_type: eventType,\n    event_id: eventId || `${eventType}_${paymentEntity.id || ''}`,\n    razorpay_order_id: String(paymentEntity.order_id || '').trim(),\n    razorpay_payment_id: String(paymentEntity.id || '').trim(),\n    amount_paise: Number.isFinite(Number(paymentEntity.amount)) ? Number(paymentEntity.amount) : null,\n    error_reason: String(paymentEntity.error_description || paymentEntity.error_code || 'payment_failed').slice(0, 200)\n  }\n}];"
+      },
+      "id": "s2s-hmac-verify",
+      "name": "Verify Razorpay Raw Body HMAC",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "s2s-sig-valid",
+      "name": "Webhook Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.event_type }}",
+              "rightValue": "payment.captured",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "s2s-is-captured",
+      "name": "Is payment.captured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/finalize_razorpay_payment",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_razorpay_order_id: $json.razorpay_order_id, p_razorpay_payment_id: $json.razorpay_payment_id, p_event_id: $json.event_id, p_event_source: 'razorpay_s2s_webhook', p_expected_amount_paise: $json.amount_paise }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "s2s-finalize-rpc",
+      "name": "Finalize Captured Payment (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1160,
+        520
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: true, duplicate: Boolean($json.body && $json.body.duplicate), ok: Boolean($json.body && $json.body.ok) }) }}",
+        "options": {
+          "responseCode": "={{ ($json.statusCode === 200 && $json.body && $json.body.ok) ? 200 : (($json.body && $json.body.status === 400) ? 400 : 500) }}"
+        }
+      },
+      "id": "s2s-respond-captured",
+      "name": "Acknowledge Captured Event",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1400,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.event_type }}",
+              "rightValue": "payment.failed",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "s2s-is-failed",
+      "name": "Is payment.failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1160,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/mark_razorpay_payment_failed",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_razorpay_order_id: $json.razorpay_order_id, p_razorpay_payment_id: $json.razorpay_payment_id, p_event_id: $json.event_id, p_error_reason: $json.error_reason }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "s2s-mark-failed-rpc",
+      "name": "Mark Payment Failed (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1400,
+        680
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: true }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "s2s-respond-ack",
+      "name": "Acknowledge Event (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1640,
+        740
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ source: 'n8n_razorpay', level: 'error', event: $json.error_code || 'webhook_signature_invalid', message: $json.error_message || 'Rejected Razorpay S2S webhook.', metadata: { workflow: '03-razorpay-webhook', path: 'snapcut-razorpay-events', http_status: $json.http_status || 401 } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "s2s-log-err",
+      "name": "Log S2S Webhook Rejection",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        900
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: false, error: $('Verify Razorpay Raw Body HMAC').item.json.error_message, code: $('Verify Razorpay Raw Body HMAC').item.json.error_code }) }}",
+        "options": {
+          "responseCode": "={{ $('Verify Razorpay Raw Body HMAC').item.json.http_status || 401 }}"
+        }
+      },
+      "id": "s2s-respond-err",
+      "name": "Return S2S Signature Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1160,
+        900
+      ]
+    }
+  ],
+  "connections": {
+    "Client Payment Verify Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Bearer Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Bearer Token": {
+      "main": [
+        [
+          {
+            "node": "Has Bearer Token?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Bearer Token?": {
+      "main": [
+        [
+          {
+            "node": "Verify Supabase JWT",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Client Auth Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Supabase JWT": {
+      "main": [
+        [
+          {
+            "node": "JWT Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "JWT Valid?": {
+      "main": [
+        [
+          {
+            "node": "Check Rate Limit (15/min)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Client Auth Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Rate Limit (15/min)": {
+      "main": [
+        [
+          {
+            "node": "Within Rate Limit?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Within Rate Limit?": {
+      "main": [
+        [
+          {
+            "node": "Verify Client HMAC (timingSafeEqual)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 429 Rate Limited",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Client HMAC (timingSafeEqual)": {
+      "main": [
+        [
+          {
+            "node": "Client Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Client Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Finalize Payment (Atomic RPC)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Client Verify Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Payment (Atomic RPC)": {
+      "main": [
+        [
+          {
+            "node": "Return Client Verification Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Client Verify Failure": {
+      "main": [
+        [
+          {
+            "node": "Return Client Verify Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Client Auth Failure": {
+      "main": [
+        [
+          {
+            "node": "Return 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Razorpay S2S Event Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Razorpay Raw Body HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Razorpay Raw Body HMAC": {
+      "main": [
+        [
+          {
+            "node": "Webhook Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Is payment.captured?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log S2S Webhook Rejection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is payment.captured?": {
+      "main": [
+        [
+          {
+            "node": "Finalize Captured Payment (RPC)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is payment.failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Captured Payment (RPC)": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Captured Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is payment.failed?": {
+      "main": [
+        [
+          {
+            "node": "Mark Payment Failed (RPC)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acknowledge Event (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Payment Failed (RPC)": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Event (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log S2S Webhook Rejection": {
+      "main": [
+        [
+          {
+            "node": "Return S2S Signature Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

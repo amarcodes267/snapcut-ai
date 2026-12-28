@@ -1,0 +1,13 @@
+User-agent: *
+Allow: /
+Disallow: /dashboard
+Disallow: /workspace
+Disallow: /preview
+Disallow: /downloads
+Disallow: /billing
+Disallow: /credits
+Disallow: /settings
+Disallow: /api-keys
+Disallow: /admin
+
+Sitemap: https://snapcut.ai/sitemap.xml

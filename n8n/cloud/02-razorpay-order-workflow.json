@@ -1,0 +1,873 @@
+{
+  "name": "SnapCut AI - 02 Razorpay Create Order (Hardened)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "snapcut-create-order",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "={{ $vars.ALLOWED_ORIGIN }}"
+        }
+      },
+      "id": "order-webhook",
+      "name": "Create Order Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        320
+      ],
+      "webhookId": "snapcut-create-order"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawHeaders = $json.headers || {};\nconst headers = Object.fromEntries(\n  Object.entries(rawHeaders).map(([k, v]) => [String(k).toLowerCase(), String(v ?? '')])\n);\nconst authHeader = headers['authorization'] || '';\nconst match = authHeader.match(/^Bearer\\s+([^\\s]+)$/i);\nconst token = match ? match[1].trim() : '';\nconst looksLikeJwt = token.length > 20 && token.split('.').length === 3;\nconst body = ($json.body && typeof $json.body === 'object') ? $json.body : {};\n\nreturn [{\n  json: {\n    has_token: looksLikeJwt,\n    access_token: looksLikeJwt ? token : '',\n    body\n  }\n}];"
+      },
+      "id": "extract-bearer-order",
+      "name": "Extract Bearer Token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.has_token }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "has-token-order",
+      "name": "Has Bearer Token?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $vars.SUPABASE_URL }}/auth/v1/user",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $vars.SUPABASE_ANON_KEY || $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.access_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "verify-jwt-order",
+      "name": "Verify Supabase JWT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        220
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode === 200 && Boolean($json.body && $json.body.id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "jwt-valid-order",
+      "name": "JWT Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1060,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n// Authoritative server-side pricing catalog (matches src/lib/constants.ts)\n// Frontend amount, credits, currency, and user_id are NEVER trusted.\nconst CATALOG = {\n  pro_monthly: { amount_paise: 99900, credits: 0, type: 'subscription', currency: 'INR' },\n  pack_100: { amount_paise: 24900, credits: 100, type: 'credit_pack', currency: 'INR' },\n  pack_500: { amount_paise: 89900, credits: 500, type: 'credit_pack', currency: 'INR' },\n  pack_2000: { amount_paise: 299900, credits: 2000, type: 'credit_pack', currency: 'INR' }\n};\n\nconst verifiedUserId = $('Verify Supabase JWT').item.json.body.id;\nconst body = $('Extract Bearer Token').item.json.body || {};\n\nconst reject = (httpStatus, code, message) => [{\n  json: { valid: false, http_status: httpStatus, error_code: code, error_message: message, verified_user_id: verifiedUserId }\n}];\n\n// Reject explicit user_id impersonation attempts\nif (body.user_id && String(body.user_id).trim() !== verifiedUserId) {\n  return reject(401, 'user_id_mismatch', 'Authenticated user does not match requested user_id.');\n}\n\nconst planId = String(body.plan_or_pack_id || '').trim();\nconst item = Object.prototype.hasOwnProperty.call(CATALOG, planId) ? CATALOG[planId] : null;\nif (!item) {\n  return reject(400, 'invalid_plan_or_pack', 'Invalid plan_or_pack_id.');\n}\n\nif (body.type && String(body.type).trim() !== item.type) {\n  return reject(400, 'plan_type_mismatch', 'Selected type does not match plan_or_pack_id.');\n}\n\nconst receipt = `sc_${crypto.randomUUID().replace(/-/g, '').slice(0, 28)}`;\nreturn [{\n  json: {\n    valid: true,\n    user_id: verifiedUserId,\n    plan_or_pack_id: planId,\n    amount_paise: item.amount_paise,\n    credits: item.credits,\n    type: item.type,\n    currency: item.currency,\n    receipt\n  }\n}];"
+      },
+      "id": "lookup-price",
+      "name": "Resolve Server-Side Price",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "order-valid",
+      "name": "Order Request Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1520,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.razorpay.com/v1/orders",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ amount: $json.amount_paise, currency: $json.currency, receipt: $json.receipt, notes: { user_id: $json.user_id, plan_or_pack_id: $json.plan_or_pack_id, type: $json.type } }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "razorpay-create",
+      "name": "Razorpay Orders API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        60
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ ($json.statusCode === 200 || $json.statusCode === 201) && Boolean($json.body && $json.body.id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "razorpay-order-ok",
+      "name": "Razorpay Order Created?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.SUPABASE_URL }}/rest/v1/transactions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Prefer",
+              "value": "return=representation"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $('Resolve Server-Side Price').item.json.user_id, type: $('Resolve Server-Side Price').item.json.type, plan_or_pack_id: $('Resolve Server-Side Price').item.json.plan_or_pack_id, credits_added: $('Resolve Server-Side Price').item.json.credits, amount_paise: $('Resolve Server-Side Price').item.json.amount_paise, currency: $('Resolve Server-Side Price').item.json.currency, razorpay_order_id: $json.body.id, status: 'created' }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "insert-tx",
+      "name": "Insert Pending Transaction",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2220,
+        -20
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ ($json.statusCode === 200 || $json.statusCode === 201) && Array.isArray($json.body) && $json.body.length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "tx-saved-ok",
+      "name": "Transaction Saved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2440,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.SUPABASE_URL }}/rest/v1/rpc/check_webhook_rate_limit",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_bucket_key: 'order:' + $('Verify Supabase JWT').item.json.body.id, p_max_requests: 10, p_window_seconds: 60 }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "rate-limit-order",
+      "name": "Check Rate Limit (10/min)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        180
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode !== 200 || ($json.body && $json.body.allowed !== false) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "rate-limit-order-ok",
+      "name": "Within Rate Limit?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1240,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: 'Too many order requests. Please wait a moment.', code: 'rate_limit_exceeded', retry_after_seconds: ($json.body && $json.body.retry_after_seconds) || 60 }) }}",
+        "options": {
+          "responseCode": 429
+        }
+      },
+      "id": "respond-429-order",
+      "name": "Return 429 Rate Limited",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1460,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $('Resolve Server-Side Price').item.json.user_id, source: 'n8n_razorpay', level: 'info', event: 'order_created', message: 'Razorpay order created successfully.', metadata: { workflow: '02-razorpay-order', order_id: $json.body[0].razorpay_order_id, plan_or_pack_id: $json.body[0].plan_or_pack_id, amount_paise: $json.body[0].amount_paise } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-order-ok",
+      "name": "Log Order Created",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2680,
+        -100
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ order_id: $('Insert Pending Transaction').item.json.body[0].razorpay_order_id, amount_paise: $('Insert Pending Transaction').item.json.body[0].amount_paise, currency: $('Insert Pending Transaction').item.json.body[0].currency, transaction_id: $('Insert Pending Transaction').item.json.body[0].id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-order",
+      "name": "Return Order JSON (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2900,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $('Resolve Server-Side Price').item.json.user_id, source: 'n8n_razorpay', level: 'error', event: 'order_creation_failed', message: 'Failed to create or persist Razorpay order.', metadata: { workflow: '02-razorpay-order', plan_or_pack_id: $('Resolve Server-Side Price').item.json.plan_or_pack_id } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-order-err",
+      "name": "Log Order Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2680,
+        140
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: 'Unable to create payment order. Please try again.', code: 'order_creation_failed' }) }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "respond-order-err",
+      "name": "Return 502 Order Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2900,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ user_id: $json.verified_user_id || null, source: 'n8n_razorpay', level: 'warn', event: $json.error_code || 'invalid_order_request', message: $json.error_message || 'Order request rejected.', metadata: { workflow: '02-razorpay-order', http_status: $json.http_status || 400 } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-order-validation",
+      "name": "Log Validation Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $('Resolve Server-Side Price').item.json.error_message, code: $('Resolve Server-Side Price').item.json.error_code }) }}",
+        "options": {
+          "responseCode": "={{ $('Resolve Server-Side Price').item.json.http_status || 400 }}"
+        }
+      },
+      "id": "respond-order-validation",
+      "name": "Return Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.SUPABASE_SERVICE_ROLE_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ source: 'n8n_razorpay', level: 'warn', event: 'auth_failed', message: 'Rejected unauthenticated Razorpay order request.', metadata: { workflow: '02-razorpay-order' } }) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "log-auth-order",
+      "name": "Log Auth Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        440
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: 'Authentication required. Provide a valid Supabase Bearer token.', code: 'unauthorized' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "respond-401-order",
+      "name": "Return 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1300,
+        440
+      ]
+    }
+  ],
+  "connections": {
+    "Create Order Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Bearer Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Bearer Token": {
+      "main": [
+        [
+          {
+            "node": "Has Bearer Token?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Bearer Token?": {
+      "main": [
+        [
+          {
+            "node": "Verify Supabase JWT",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Auth Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Supabase JWT": {
+      "main": [
+        [
+          {
+            "node": "JWT Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "JWT Valid?": {
+      "main": [
+        [
+          {
+            "node": "Check Rate Limit (10/min)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Auth Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Rate Limit (10/min)": {
+      "main": [
+        [
+          {
+            "node": "Within Rate Limit?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Within Rate Limit?": {
+      "main": [
+        [
+          {
+            "node": "Resolve Server-Side Price",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 429 Rate Limited",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Server-Side Price": {
+      "main": [
+        [
+          {
+            "node": "Order Request Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Order Request Valid?": {
+      "main": [
+        [
+          {
+            "node": "Razorpay Orders API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Validation Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Razorpay Orders API": {
+      "main": [
+        [
+          {
+            "node": "Razorpay Order Created?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Razorpay Order Created?": {
+      "main": [
+        [
+          {
+            "node": "Insert Pending Transaction",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Order Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Pending Transaction": {
+      "main": [
+        [
+          {
+            "node": "Transaction Saved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transaction Saved?": {
+      "main": [
+        [
+          {
+            "node": "Log Order Created",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Order Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Order Created": {
+      "main": [
+        [
+          {
+            "node": "Return Order JSON (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Order Failure": {
+      "main": [
+        [
+          {
+            "node": "Return 502 Order Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Validation Failure": {
+      "main": [
+        [
+          {
+            "node": "Return Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Auth Failure": {
+      "main": [
+        [
+          {
+            "node": "Return 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

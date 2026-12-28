@@ -1,0 +1,309 @@
+{
+  "name": "SnapCut AI - 04 24h Cloudinary Cleanup & 7d Retention (Hardened)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 1 }]
+        }
+      },
+      "id": "hourly-cron",
+      "name": "Every Hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 360]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/uploads?status=neq.expired&expires_at=lt.{{ encodeURIComponent(new Date().toISOString()) }}&cleanup_attempts=lt.5&select=id,original_public_id,result_public_id,cleanup_attempts&order=expires_at.asc&limit=100",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {
+          "timeout": 15000,
+          "response": { "response": { "fullResponse": true, "neverError": true } }
+        }
+      },
+      "id": "fetch-expired",
+      "name": "Fetch Expired Uploads",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [380, 360],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $json || {};\nconst executedAt = new Date().toISOString();\nconst cloudName = String($env.CLOUDINARY_CLOUD_NAME || '').trim();\n\nif (resp.statusCode !== 200 || !Array.isArray(resp.body)) {\n  return [{\n    json: {\n      has_items: false,\n      fetch_failed: true,\n      executed_at: executedAt,\n      checked: 0,\n      error_message: `Failed to fetch expired uploads (HTTP ${resp.statusCode || 'network_error'}).`\n    }\n  }];\n}\n\nif (!cloudName) {\n  return [{\n    json: {\n      has_items: false,\n      fetch_failed: true,\n      executed_at: executedAt,\n      checked: 0,\n      error_message: 'CLOUDINARY_CLOUD_NAME is not configured.'\n    }\n  }];\n}\n\nconst rows = resp.body;\nif (rows.length === 0) {\n  return [{\n    json: {\n      has_items: false,\n      fetch_failed: false,\n      executed_at: executedAt,\n      checked: 0\n    }\n  }];\n}\n\n// Only allow deleting assets strictly inside SnapCut's temporary folder.\n// Skip external:* public API source IDs and reject any traversal/permanent paths.\nconst isSafeTempPublicId = (id) => {\n  if (typeof id !== 'string') return false;\n  const trimmed = id.trim();\n  if (!trimmed || trimmed.startsWith('external:')) return false;\n  if (!trimmed.startsWith('snapcut-temp/')) return false;\n  if (trimmed.includes('..')) return false;\n  return true;\n};\n\nreturn rows.map((row) => {\n  const publicIds = [row.original_public_id, row.result_public_id]\n    .filter(isSafeTempPublicId)\n    .map((id) => id.trim());\n  const uniquePublicIds = Array.from(new Set(publicIds));\n  return {\n    json: {\n      has_items: true,\n      fetch_failed: false,\n      executed_at: executedAt,\n      upload_id: row.id,\n      public_ids: uniquePublicIds,\n      has_cloudinary_ids: uniquePublicIds.length > 0,\n      prior_attempts: Number(row.cleanup_attempts || 0)\n    }\n  };\n});"
+      },
+      "id": "prepare-cleanup",
+      "name": "Prepare Safe Cleanup Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [600, 360]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.has_items }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "has-expired-rows",
+      "name": "Has Expired Uploads?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [820, 360]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.has_cloudinary_ids }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "has-cloudinary-ids",
+      "name": "Has Temp Cloudinary IDs?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1040, 220]
+    },
+    {
+      "parameters": {
+        "method": "DELETE",
+        "url": "=https://api.cloudinary.com/v1_1/{{ $env.CLOUDINARY_CLOUD_NAME }}/resources/image/upload",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ public_ids: $json.public_ids }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": { "response": { "fullResponse": true, "neverError": true } }
+        }
+      },
+      "id": "delete-cloudinary",
+      "name": "Delete Assets from Cloudinary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1280, 140],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $json || {};\nconst ctx = $('Has Temp Cloudinary IDs?').item.json;\nconst status = Number(resp.statusCode || 0);\nconst body = resp.body || {};\nconst requestedIds = Array.isArray(ctx.public_ids) ? ctx.public_ids : [];\n\n// Handle HTTP/auth/timeout/rate-limit errors without aborting the batch\nif (status === 401 || status === 403) {\n  return [{\n    json: {\n      upload_id: ctx.upload_id,\n      rpc_status: 'retry',\n      deleted_count: 0,\n      already_missing_count: 0,\n      failed_count: requestedIds.length,\n      error_reason: `cloudinary_auth_error_http_${status}`\n    }\n  }];\n}\nif (status === 429) {\n  return [{\n    json: {\n      upload_id: ctx.upload_id,\n      rpc_status: 'retry',\n      deleted_count: 0,\n      already_missing_count: 0,\n      failed_count: requestedIds.length,\n      error_reason: 'cloudinary_rate_limited'\n    }\n  }];\n}\nif (status === 404) {\n  // Entire batch reported missing — treat safely as already deleted\n  return [{\n    json: {\n      upload_id: ctx.upload_id,\n      rpc_status: 'expired',\n      deleted_count: 0,\n      already_missing_count: requestedIds.length,\n      failed_count: 0,\n      error_reason: null\n    }\n  }];\n}\nif (status !== 200 || !body.deleted || typeof body.deleted !== 'object') {\n  return [{\n    json: {\n      upload_id: ctx.upload_id,\n      rpc_status: 'retry',\n      deleted_count: 0,\n      already_missing_count: 0,\n      failed_count: requestedIds.length,\n      error_reason: status ? `cloudinary_http_${status}` : 'cloudinary_network_or_timeout'\n    }\n  }];\n}\n\nlet deletedCount = 0;\nlet missingCount = 0;\nlet failedCount = 0;\nfor (const id of requestedIds) {\n  const outcome = String(body.deleted[id] || '').toLowerCase();\n  if (outcome === 'deleted') deletedCount += 1;\n  else if (outcome === 'not_found') missingCount += 1;\n  else failedCount += 1;\n}\n\nconst isPartial = Boolean(body.partial) || failedCount > 0;\nreturn [{\n  json: {\n    upload_id: ctx.upload_id,\n    rpc_status: isPartial ? 'retry' : 'expired',\n    deleted_count: deletedCount,\n    already_missing_count: missingCount,\n    failed_count: failedCount,\n    error_reason: isPartial ? `cloudinary_partial_failure_${failedCount}_assets` : null\n  }\n}];"
+      },
+      "id": "classify-delete",
+      "name": "Classify Cloudinary Deletion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1500, 140]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{\n  json: {\n    upload_id: $json.upload_id,\n    rpc_status: 'expired',\n    deleted_count: 0,\n    already_missing_count: 0,\n    failed_count: 0,\n    error_reason: null\n  }\n}];"
+      },
+      "id": "skip-no-assets",
+      "name": "Skip Non-Cloudinary Asset",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1280, 320]
+    },
+    {
+      "parameters": {
+        "mode": "append",
+        "options": {}
+      },
+      "id": "merge-results",
+      "name": "Merge Cleanup Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1740, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/mark_upload_cleanup_result",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_upload_id: $json.upload_id, p_status: $json.rpc_status, p_error: $json.error_reason }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": { "response": { "fullResponse": true, "neverError": true } }
+        }
+      },
+      "id": "mark-cleanup-rpc",
+      "name": "Update Upload Cleanup Status (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const merged = $('Merge Cleanup Results').all().map((i) => i.json);\nconst executedAt = new Date().toISOString();\nlet deleted = 0;\nlet missing = 0;\nlet failed = 0;\nlet markedExpired = 0;\nconst errors = [];\n\nfor (const item of merged) {\n  deleted += Number(item.deleted_count || 0);\n  missing += Number(item.already_missing_count || 0);\n  failed += Number(item.failed_count || 0);\n  if (item.rpc_status === 'expired') markedExpired += 1;\n  if (item.error_reason) errors.push(item.error_reason);\n}\n\nconst uniqueErrors = Array.from(new Set(errors)).slice(0, 10);\nconst status = failed === 0 ? 'success' : (markedExpired > 0 ? 'partial' : 'error');\n\nreturn [{\n  json: {\n    executed_at: executedAt,\n    checked: merged.length,\n    deleted,\n    already_missing: missing,\n    failed,\n    marked_expired: markedExpired,\n    cleanup_status: status,\n    error_summary: uniqueErrors.length ? uniqueErrors.join(', ') : null\n  }\n}];"
+      },
+      "id": "aggregate-summary",
+      "name": "Aggregate Cleanup Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2180, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $json || {};\nreturn [{\n  json: {\n    executed_at: ctx.executed_at || new Date().toISOString(),\n    checked: 0,\n    deleted: 0,\n    already_missing: 0,\n    failed: ctx.fetch_failed ? 1 : 0,\n    marked_expired: 0,\n    cleanup_status: ctx.fetch_failed ? 'error' : 'idle',\n    error_summary: ctx.error_message || null\n  }\n}];"
+      },
+      "id": "idle-summary",
+      "name": "Build Idle/Fetch-Error Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1040, 480]
+    },
+    {
+      "parameters": {
+        "mode": "append",
+        "options": {}
+      },
+      "id": "merge-summary",
+      "name": "Unify Run Summary",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2400, 360]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/purge_expired_metadata",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_upload_retention_days: 7, p_log_retention_days: 7, p_batch_size: 500 }) }}",
+        "options": {
+          "timeout": 20000,
+          "response": { "response": { "fullResponse": true, "neverError": true } }
+        }
+      },
+      "id": "purge-7d-rpc",
+      "name": "Run 7-Day Metadata Retention (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2620, 360],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/rpc/expire_overdue_subscriptions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 15000,
+          "response": { "response": { "fullResponse": true, "neverError": true } }
+        }
+      },
+      "id": "expire-subs-rpc",
+      "name": "Expire Overdue Subscriptions (RPC)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2840, 360],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ source: 'n8n_cleanup', level: $('Unify Run Summary').item.json.cleanup_status === 'error' ? 'error' : ($('Unify Run Summary').item.json.cleanup_status === 'partial' ? 'warn' : 'info'), event: 'cleanup_24h_executed', message: `Cleanup ${$('Unify Run Summary').item.json.cleanup_status}: checked=${$('Unify Run Summary').item.json.checked}, deleted=${$('Unify Run Summary').item.json.deleted}, missing=${$('Unify Run Summary').item.json.already_missing}, failed=${$('Unify Run Summary').item.json.failed}`, metadata: { workflow: '04-cleanup-24h', executed_at: $('Unify Run Summary').item.json.executed_at, assets_checked: $('Unify Run Summary').item.json.checked, assets_deleted: $('Unify Run Summary').item.json.deleted, assets_already_missing: $('Unify Run Summary').item.json.already_missing, assets_failed: $('Unify Run Summary').item.json.failed, marked_expired: $('Unify Run Summary').item.json.marked_expired, cleanup_status: $('Unify Run Summary').item.json.cleanup_status, error_summary: $('Unify Run Summary').item.json.error_summary, retention_ok: Boolean($('Run 7-Day Metadata Retention (RPC)').item.json.statusCode === 200 && $('Run 7-Day Metadata Retention (RPC)').item.json.body && $('Run 7-Day Metadata Retention (RPC)').item.json.body.ok), uploads_purged: ($('Run 7-Day Metadata Retention (RPC)').item.json.body && $('Run 7-Day Metadata Retention (RPC)').item.json.body.uploads_deleted) || 0, logs_purged: ($('Run 7-Day Metadata Retention (RPC)').item.json.body && $('Run 7-Day Metadata Retention (RPC)').item.json.body.logs_deleted) || 0, subs_expired: ($json.body && $json.body.expired_count) || 0, subs_cancelled: ($json.body && $json.body.cancelled_count) || 0 } }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "id": "log-cleanup",
+      "name": "Log Cleanup Audit Entry",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3060, 360],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Every Hour": { "main": [[{ "node": "Fetch Expired Uploads", "type": "main", "index": 0 }]] },
+    "Fetch Expired Uploads": { "main": [[{ "node": "Prepare Safe Cleanup Batch", "type": "main", "index": 0 }]] },
+    "Prepare Safe Cleanup Batch": { "main": [[{ "node": "Has Expired Uploads?", "type": "main", "index": 0 }]] },
+    "Has Expired Uploads?": {
+      "main": [
+        [{ "node": "Has Temp Cloudinary IDs?", "type": "main", "index": 0 }],
+        [{ "node": "Build Idle/Fetch-Error Summary", "type": "main", "index": 0 }]
+      ]
+    },
+    "Has Temp Cloudinary IDs?": {
+      "main": [
+        [{ "node": "Delete Assets from Cloudinary", "type": "main", "index": 0 }],
+        [{ "node": "Skip Non-Cloudinary Asset", "type": "main", "index": 0 }]
+      ]
+    },
+    "Delete Assets from Cloudinary": { "main": [[{ "node": "Classify Cloudinary Deletion", "type": "main", "index": 0 }]] },
+    "Classify Cloudinary Deletion": { "main": [[{ "node": "Merge Cleanup Results", "type": "main", "index": 0 }]] },
+    "Skip Non-Cloudinary Asset": { "main": [[{ "node": "Merge Cleanup Results", "type": "main", "index": 1 }]] },
+    "Merge Cleanup Results": { "main": [[{ "node": "Update Upload Cleanup Status (RPC)", "type": "main", "index": 0 }]] },
+    "Update Upload Cleanup Status (RPC)": { "main": [[{ "node": "Aggregate Cleanup Summary", "type": "main", "index": 0 }]] },
+    "Aggregate Cleanup Summary": { "main": [[{ "node": "Unify Run Summary", "type": "main", "index": 0 }]] },
+    "Build Idle/Fetch-Error Summary": { "main": [[{ "node": "Unify Run Summary", "type": "main", "index": 1 }]] },
+    "Unify Run Summary": { "main": [[{ "node": "Run 7-Day Metadata Retention (RPC)", "type": "main", "index": 0 }]] },
+    "Run 7-Day Metadata Retention (RPC)": { "main": [[{ "node": "Expire Overdue Subscriptions (RPC)", "type": "main", "index": 0 }]] },
+    "Expire Overdue Subscriptions (RPC)": { "main": [[{ "node": "Log Cleanup Audit Entry", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" }
+}
